@@ -1,7 +1,7 @@
 [general]
 name=MGWR (Multiscale GWR)
 qgisMinimumVersion=3.16
-qgisMaximumVersion=3.99
+qgisMaximumVersion=4.99
 description=Multiscale geographically weighted regression (MGWR) and GWR: per-variable bandwidths, local coefficients, t and p values, plus a self-contained HTML report. Pure Python, no extra dependencies.
 about=MGWR and GWR for QGIS, matching the Multiscale Geographically Weighted Regression tool of ArcGIS Pro.
     Every feature gets its own regression coefficients, and each independent variable is allowed to have its own spatial bandwidth, so large-scale (global) and small-scale (local) processes can coexist in one model.
@@ -16,9 +16,9 @@ about=MGWR and GWR for QGIS, matching the Multiscale Geographically Weighted Reg
     The implementation is pure Python (numpy only, as shipped with QGIS). No network access, no bundled binaries, no external services.
     Numerically validated against the reference mgwr Python package on the Georgia sample data: selected bandwidths and local coefficients agree.
     Sample data (400 points with known true coefficients) is included in the sample_data folder for a quick test run.
-version=1.0.0
+version=1.0.1
 author=GIS Spatial Statistics Toolkit
-email=lyawssg123-ai@users.noreply.github.com
+email=3563271561@qq.com
 category=Vector
 tags=regression,spatial statistics,gwr,mgwr,geographically weighted regression,spatial analysis
 homepage=https://github.com/lyawssg123-ai/mgwr-qgis
@@ -27,10 +27,11 @@ tracker=https://github.com/lyawssg123-ai/mgwr-qgis/issues
 icon=icons/mgwr.svg
 experimental=False
 deprecated=False
-supportsQt6=True
 hasProcessingProvider=yes
 server=False
-changelog=1.0.0 - First public release.
+changelog=1.0.1 - Removed the deprecated supportsQt6 flag; qgisMaximumVersion raised to 4.99 so that QGIS 4 compatibility is detected from the metadata.
+    Contact email changed to a real, reachable address for plugin repository confirmation and review feedback.
+    1.0.0 - First public release.
     MGWR and GWR estimation with adaptive or fixed, bisquare or gaussian kernels.
     Bandwidth selection by AICc, AIC, BIC and CV.
     Exact (R matrix) and approximate inference for standard errors.
