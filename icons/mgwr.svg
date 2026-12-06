@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1e3a8a"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="13" fill="url(#g)"/>
+  <!-- 三个不同尺度的“窗口”：大、中、小，示意多尺度 -->
+  <circle cx="21" cy="22" r="14" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="33" cy="33" r="9"  fill="none" stroke="#ffffff" stroke-opacity="0.7"  stroke-width="2"/>
+  <circle cx="44" cy="43" r="4.5" fill="#ffffff"/>
+  <!-- 回归线示意 -->
+  <path d="M14 50 L50 14" stroke="#ffffff" stroke-opacity="0.9" stroke-width="3"
+        stroke-linecap="round"/>
+  <circle cx="21" cy="22" r="2.4" fill="#ffffff" fill-opacity="0.9"/>
+  <circle cx="33" cy="33" r="2.4" fill="#ffffff" fill-opacity="0.9"/>
+</svg>
