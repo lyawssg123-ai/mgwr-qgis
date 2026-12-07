@@ -7,4 +7,3 @@
 # Software Foundation; either version 2 of the License, or (at your option)
 # any later version.
 """alg 包：QGIS Processing 算法与 provider。"""
-

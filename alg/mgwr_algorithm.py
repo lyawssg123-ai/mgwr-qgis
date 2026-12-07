@@ -508,7 +508,7 @@ def _source_name(src):
             try:
                 val = fn()
             except Exception:
-                continue
+                val = None
             if val:
                 return str(val)
     return "输入图层"
@@ -670,6 +670,6 @@ def _summary(feedback, best, mgwr, gwr, ols, term_names, fixed):
                       % (ols["aicc"], gwr["aicc"],
                          " ｜ MGWR AICc = %.2f" % mgwr["aicc"] if mgwr is not None else ""))
     if mgwr is not None:
-        feedback.pushInfo("各变量带宽：%s"
-                          % "，".join("%s=%s" % (nm, _bw_text(b, fixed))
-                                      for nm, b in zip(term_names, mgwr["bws"])))
+        bw_txt = "，".join("%s=%s" % (nm, _bw_text(b, fixed))
+                          for nm, b in zip(term_names, mgwr["bws"]))
+        feedback.pushInfo("各变量带宽：%s" % bw_txt)

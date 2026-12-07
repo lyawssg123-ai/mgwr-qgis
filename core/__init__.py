@@ -7,4 +7,3 @@
 # Software Foundation; either version 2 of the License, or (at your option)
 # any later version.
 """core 包：MGWR / GWR 数值算法与报告渲染（纯 numpy，可脱离 QGIS 使用）。"""
-

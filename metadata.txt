@@ -16,7 +16,7 @@ about=MGWR and GWR for QGIS, matching the Multiscale Geographically Weighted Reg
     The implementation is pure Python (numpy only, as shipped with QGIS). No network access, no bundled binaries, no external services.
     Numerically validated against the reference mgwr Python package on the Georgia sample data: selected bandwidths and local coefficients agree.
     Sample data (400 points with known true coefficients) is included in the sample_data folder for a quick test run.
-version=1.0.1
+version=1.0.2
 author=GIS Spatial Statistics Toolkit
 email=3563271561@qq.com
 category=Vector
@@ -29,7 +29,10 @@ experimental=False
 deprecated=False
 hasProcessingProvider=yes
 server=False
-changelog=1.0.1 - Removed the deprecated supportsQt6 flag; qgisMaximumVersion raised to 4.99 so that QGIS 4 compatibility is detected from the metadata.
+changelog=1.0.2 - Fixed the Bandit B112 finding (try/except/continue in the source name helper) that blocked the previous upload.
+    QAction is now resolved dynamically, so the plugin imports on both Qt5 (QGIS 3) and Qt6 (QGIS 4).
+    Code style clean-up: unused import, trailing blank lines and continuation indentation reported by flake8.
+    1.0.1 - Removed the deprecated supportsQt6 flag; qgisMaximumVersion raised to 4.99 so that QGIS 4 compatibility is detected from the metadata.
     Contact email changed to a real, reachable address for plugin repository confirmation and review feedback.
     1.0.0 - First public release.
     MGWR and GWR estimation with adaptive or fixed, bisquare or gaussian kernels.

@@ -255,7 +255,6 @@ def _as_dist(coords, dist=None):
     return _Dist(coords)
 
 
-
 def _safe_inv(a):
     try:
         return np.linalg.inv(a)

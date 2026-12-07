@@ -8,13 +8,17 @@
 # any later version.
 """plugin.py —— 插件入口：注册工具箱算法、工具栏按钮与菜单项。"""
 
-import os
-
+from qgis.PyQt import QtGui, QtWidgets
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction
 from qgis.core import QgsApplication
 
 from .plugin_utils import plugin_icon
+
+# QAction lives in QtGui on Qt6 (QGIS 4) and in QtWidgets on Qt5 (QGIS 3).
+# Resolve it dynamically so that neither import is hard-coded to the wrong module.
+QAction = getattr(QtGui, "QAction", None)
+if QAction is None:
+    QAction = getattr(QtWidgets, "QAction")
 
 
 class MGWRPlugin(object):
