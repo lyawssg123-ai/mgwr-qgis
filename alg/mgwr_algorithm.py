@@ -61,6 +61,7 @@ except (ImportError, AttributeError):  # pragma: no cover
 
 from ..core import mgwr_core as core
 from ..core import report as report_mod
+from . import coef_maps
 
 KERNEL_ITEMS = ["自适应双平方核（bisquare，推荐）",
                 "自适应高斯核（gaussian）",
@@ -69,6 +70,9 @@ KERNEL_ITEMS = ["自适应双平方核（bisquare，推荐）",
 CRITERION_ITEMS = ["AICc（推荐）", "AIC", "BIC", "CV"]
 MODEL_ITEMS = ["MGWR：多带宽（每个变量各自尺度，推荐）",
                "GWR：单带宽（所有变量同一尺度，更快）"]
+COEF_MAP_ITEMS = ["不生成（最快）",
+                  "系数分级图（每个变量一张）",
+                  "系数分级图 + 显著性分类图（每个变量两张）"]
 
 
 class _Cancelled(Exception):
@@ -102,6 +106,8 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
     INFERENCE = "INFERENCE"
     BW_MIN = "BW_MIN"
     BW_MAX = "BW_MAX"
+    FDR = "FDR"
+    COEF_MAPS = "COEF_MAPS"
     OUTPUT = "OUTPUT"
     COEF_CSV = "COEF_CSV"
     REPORT = "REPORT"
@@ -140,10 +146,13 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
             "含空值的要素会被自动剔除。\n\n"
             "【输出】\n"
             "• 结果图层：原始字段 + yhat / resid / localR2 / 局部条件数，"
-            "以及各变量的局部系数、标准误、t 值、p 值；\n"
+            "以及各变量的局部系数、标准误、t 值、p 值与 FDR 校正后的 q 值；\n"
+            "• 系数专题图：可选，自动为每个变量生成系数分级图与显著性分类图，"
+            "按“负=蓝、正=红”发散配色，直接可用于出图；\n"
             "• 系数表 CSV；\n"
             "• HTML 报告（模型比较、带宽表、系数统计、诊断信息）。\n\n"
             "【提示】样本量 2000 以上建议先用 GWR 模式；经纬度图层会自动等距投影后再算距离。"
+            "运行中可随时点“取消”，带宽搜索阶段也会立即响应。"
         )
 
     # ------------------------------------------------------------------
@@ -203,6 +212,14 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
             type=QgsProcessingParameterNumber.Double, defaultValue=0.0,
             minValue=0.0, optional=True))
 
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.FDR, self.tr("输出 FDR 校正后的显著性（Benjamini-Hochberg）"),
+            defaultValue=True, optional=True))
+
+        self.addParameter(QgsProcessingParameterEnum(
+            self.COEF_MAPS, self.tr("系数专题图（自动出图）"),
+            options=COEF_MAP_ITEMS, defaultValue=1, optional=True))
+
         self.addParameter(QgsProcessingParameterFeatureSink(
             self.OUTPUT, self.tr("结果图层（含局部系数）"),
             type=QgsProcessing.TypeVectorAnyGeometry, createByDefault=True))
@@ -219,7 +236,7 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):
         try:
             return self._run(parameters, context, feedback)
-        except _Cancelled:
+        except (_Cancelled, core.CancelledByUser):
             feedback.pushInfo("用户已取消。")
             return {}
         except QgsProcessingException:
@@ -270,6 +287,9 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
         inf_idx = self.parameterAsEnum(parameters, self.INFERENCE, context)
         bw_min = self.parameterAsDouble(parameters, self.BW_MIN, context) or None
         bw_max = self.parameterAsDouble(parameters, self.BW_MAX, context) or None
+        use_fdr = self.parameterAsBool(parameters, self.FDR, context)
+        map_mode = self.parameterAsEnum(parameters, self.COEF_MAPS, context)
+        cancel = feedback.isCanceled
 
         kernel, fixed = _kernel_from_index(kernel_idx)
         criterion = ["AICc", "AIC", "BIC", "CV"][crit_idx]
@@ -359,16 +379,37 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
         bw_kwargs = dict(kernel=kernel, fixed=fixed, criterion=criterion,
                          bw_min=bw_min, bw_max=bw_max)
 
+        # ---------------- 3.5 共线性预检（跑完才发现太浪费） ----------------
+        try:
+            vif_pre = core.vif(X)
+            bad = []
+            for j in range(1, len(term_names)):
+                v = float(vif_pre[j])
+                if np.isfinite(v) and v > 10.0:
+                    bad.append("%s（VIF=%.1f）" % (term_names[j], v))
+            if bad:
+                feedback.pushWarning(
+                    "共线性预检未通过：%s 的 VIF > 10，局部系数会不稳定。"
+                    "建议剔除或合并这些变量后重新运行（结果仍会给出，请谨慎解释）。"
+                    % "、".join(bad))
+            elif np.isfinite(vif_pre[1:]).any():
+                feedback.pushInfo("共线性预检通过（所有自变量 VIF ≤ 10）。")
+        except Exception as exc:                     # 预检失败不影响主流程
+            feedback.pushWarning("共线性预检跳过：%s" % exc)
+
         # ---------------- 4. 建模 ----------------
         feedback.pushInfo("拟合 OLS 基准模型……")
         ols = core.ols_fit(y, X)
 
         feedback.setProgress(34)
         feedback.pushInfo("选择 GWR 带宽（%s）……" % criterion)
-        bw_gwr, score_gwr, _ = core.select_bw(coords, y, X, **bw_kwargs)
+        bw_gwr, score_gwr, _ = core.select_bw(
+            coords, y, X, cancel=cancel,
+            on_eval=_eval_progress(feedback, 34, 2), **bw_kwargs)
         feedback.pushInfo("GWR 最优带宽：%s（%s = %.3f）"
                           % (_bw_text(bw_gwr, fixed), criterion, score_gwr))
-        gwr = core.gwr_fit(coords, y, X, bw_gwr, kernel=kernel, fixed=fixed)
+        gwr = core.gwr_fit(coords, y, X, bw_gwr, kernel=kernel, fixed=fixed,
+                           cancel=cancel)
         gwr["bw"] = bw_gwr
 
         mgwr = None
@@ -383,7 +424,7 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
             mgwr = core.mgwr_fit(
                 coords, y, X, init_bw=bw_gwr, max_iter=max_iter,
                 bw_refit_iters=(10 ** 9 if bw_refit < 0 else bw_refit),
-                inference=inference, progress=_p,
+                inference=inference, progress=_p, cancel=cancel,
                 log=feedback.pushInfo, **bw_kwargs)
             feedback.pushInfo("MGWR 迭代 %d 轮，各变量带宽：%s"
                               % (mgwr["iters"],
@@ -396,7 +437,14 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
         # ---------------- 5. 诊断与 p 值 ----------------
         diag = core.model_diagnostics(y, X, best["resid"], coords)
         df_t = max(n - best["tr_s"], 1.0)
-        pvals = _pvalues(best["tvalues"], df_t)
+        pvals = core.pvalues_two_sided(best["tvalues"], df_t)
+        qvals = core.fdr_bh(pvals) if use_fdr else None
+        if qvals is not None:
+            sig_raw = float(np.mean(pvals < 0.05) * 100.0)
+            sig_fdr = float(np.mean(qvals < 0.05) * 100.0)
+            feedback.pushInfo(
+                "显著性（p<0.05）占 %.1f%%；FDR 校正后（q<0.05）占 %.1f%%，"
+                "两者之差即为多重检验造成的假阳性部分。" % (sig_raw, sig_fdr))
 
         local_r2 = best.get("local_r2")
         if local_r2 is None:
@@ -416,20 +464,23 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
         for j, nm in enumerate(term_names):
             base_nm = "Cons" if j == 0 else (re.sub(r"[^0-9A-Za-z_]", "_", nm)[:6]
                                              or "V%d" % j)
-            coef_names.append({
+            entry = {
                 "b": _uniq(used, "b_" + base_nm),
                 "se": _uniq(used, "se_" + base_nm),
                 "t": _uniq(used, "t_" + base_nm),
                 "p": _uniq(used, "p_" + base_nm),
-            })
+                "q": (_uniq(used, "q_" + base_nm) if use_fdr else ""),
+            }
+            coef_names.append(entry)
 
         out_fields = QgsFields()
         for f in fields:
             out_fields.append(f)
         for nm in stat_names:
             out_fields.append(_new_field(nm))
+        coef_keys = ("b", "se", "t", "p", "q") if use_fdr else ("b", "se", "t", "p")
         for cn in coef_names:
-            for key in ("b", "se", "t", "p"):
+            for key in coef_keys:
                 out_fields.append(_new_field(cn[key]))
 
         wkb = src.wkbType()
@@ -451,6 +502,8 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
             for j in range(len(term_names)):
                 attrs.extend([_num(best["betas"][i, j]), _num(best["se"][i, j]),
                               _num(best["tvalues"][i, j]), _num(pvals[i, j])])
+                if use_fdr:
+                    attrs.append(_num(qvals[i, j]))
             feat = QgsFeature(out_fields)
             feat.setGeometry(geoms[i])
             feat.setAttributes(attrs)
@@ -458,11 +511,16 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
 
         outputs = {self.OUTPUT: dest_id}
 
+        # ---------------- 6.5 系数专题图（挂到图层加载后的主线程回调） ----------------
+        if map_mode > 0:
+            _attach_coef_maps(context, dest_id, term_names, coef_names,
+                              map_mode, use_fdr, feedback)
+
         # ---------------- 7. 系数 CSV ----------------
         csv_path = self.parameterAsFileOutput(parameters, self.COEF_CSV, context)
         if csv_path:
             feedback.pushInfo("导出系数表：%s" % csv_path)
-            _write_csv(csv_path, term_names, pt_arr, y, best, pvals)
+            _write_csv(csv_path, term_names, pt_arr, y, best, pvals, qvals)
             outputs[self.COEF_CSV] = csv_path
 
         # ---------------- 8. HTML 报告 ----------------
@@ -472,13 +530,14 @@ class MGWRAlgorithm(QgsProcessingAlgorithm):
             ctx = _report_context(
                 _source_name(src), n, skipped, y_name, x_names, model_idx,
                 kernel_idx, criterion, fixed, ols, gwr, mgwr, diag, term_names,
-                best, pvals, local_r2, cond, geo_note, notes)
+                best, pvals, local_r2, cond, geo_note, notes, qvals=qvals)
             with open(report_path, "w", encoding="utf-8") as fh:
                 fh.write(report_mod.build_html(ctx))
             outputs[self.REPORT] = report_path
 
         feedback.setProgress(100)
-        _summary(feedback, best, mgwr, gwr, ols, term_names, fixed)
+        _summary(feedback, best, mgwr, gwr, ols, term_names, fixed,
+                 pvals=pvals, qvals=qvals)
         return outputs
 
 
@@ -539,12 +598,41 @@ def _standardized(resid):
     return (resid - resid.mean()) / sd
 
 
-def _pvalues(tvalues, df):
-    out = np.empty_like(tvalues)
-    for i in range(tvalues.shape[0]):
-        for j in range(tvalues.shape[1]):
-            out[i, j] = 2.0 * core.t_sf(tvalues[i, j], df)
-    return np.clip(out, 0.0, 1.0)
+def _eval_progress(feedback, base, span):
+    """按目标函数调用次数做渐近式进度更新（带宽搜索内部无固定总步数）。"""
+    state = {"n": 0}
+
+    def tick():
+        state["n"] += 1
+        frac = 1.0 - 1.0 / (1.0 + 0.45 * state["n"])
+        feedback.setProgress(int(base + span * frac))
+
+    return tick
+
+
+def _attach_coef_maps(context, dest_id, term_names, coef_names, mode,
+                      use_fdr, feedback):
+    """把系数出图钩子挂到结果图层的「加载完成」回调上（该回调在主线程执行）。"""
+    if not coef_maps.available():
+        feedback.pushWarning("当前 QGIS 版本不支持图层后处理，已跳过系数专题图。")
+        return
+    if mode >= 2 and not use_fdr:
+        feedback.pushWarning("显著性分类图需要 FDR 校正的 q 值，本次未启用 FDR，"
+                             "已改为只生成系数分级图。")
+        mode = 1
+    terms = []
+    for j, nm in enumerate(term_names):
+        entry = coef_names[j]
+        terms.append({"name": nm, "b": entry["b"],
+                      "q": entry.get("q", "") if mode >= 2 else ""})
+    try:
+        details = context.layerToLoadOnCompletionDetails(dest_id)
+        if details is None:
+            feedback.pushWarning("结果图层不会自动加载到工程，已跳过系数专题图。")
+            return
+        details.setPostProcessor(coef_maps.CoefMapPostProcessor(terms, mode))
+    except Exception as exc:
+        feedback.pushWarning("系数专题图钩子挂载失败（不影响结果）：%s" % exc)
 
 
 def _working_coords(pt, crs, feedback):
@@ -577,10 +665,12 @@ def _working_coords(pt, crs, feedback):
     return pt, ""
 
 
-def _write_csv(path, term_names, pts, y, best, pvals):
+def _write_csv(path, term_names, pts, y, best, pvals, qvals=None):
     header = ["x", "y", "y_obs", "yhat", "resid", "local_r2"]
     for nm in term_names:
         header += ["b_" + nm, "se_" + nm, "t_" + nm, "p_" + nm]
+        if qvals is not None:
+            header += ["q_" + nm]
     lr = best.get("local_r2")
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
@@ -591,28 +681,36 @@ def _write_csv(path, term_names, pts, y, best, pvals):
             for j in range(len(term_names)):
                 row += [best["betas"][i, j], best["se"][i, j],
                         best["tvalues"][i, j], pvals[i, j]]
+                if qvals is not None:
+                    row += [qvals[i, j]]
             w.writerow([("%.6f" % v) if isinstance(v, float) else v for v in row])
 
 
-def _coef_table(best, term_names, pvals):
+def _coef_table(best, term_names, pvals, qvals=None):
     out = []
     for j, nm in enumerate(term_names):
         b = best["betas"][:, j]
         p = pvals[:, j]
-        out.append({
+        row = {
             "name": nm,
             "min": float(np.min(b)), "p25": float(np.percentile(b, 25)),
             "median": float(np.median(b)), "mean": float(np.mean(b)),
             "p75": float(np.percentile(b, 75)), "max": float(np.max(b)),
             "sig_pos": float(np.mean((p < 0.05) & (b > 0)) * 100.0),
             "sig_neg": float(np.mean((p < 0.05) & (b < 0)) * 100.0),
-        })
+        }
+        if qvals is not None:
+            q = qvals[:, j]
+            row["sig_pos_q"] = float(np.mean((q < 0.05) & (b > 0)) * 100.0)
+            row["sig_neg_q"] = float(np.mean((q < 0.05) & (b < 0)) * 100.0)
+        out.append(row)
     return out
 
 
 def _report_context(layer_name, n, skipped, y_name, x_names, model_idx,
                     kernel_idx, criterion, fixed, ols, gwr, mgwr, diag,
-                    term_names, best, pvals, local_r2, cond, geo_note, notes):
+                    term_names, best, pvals, local_r2, cond, geo_note, notes,
+                    qvals=None):
     notes = list(notes)
     if geo_note:
         notes.append("!" + geo_note)
@@ -633,8 +731,8 @@ def _report_context(layer_name, n, skipped, y_name, x_names, model_idx,
                          "可考虑按全局变量处理（半参数 GWR/MGWR）。"
                          % "、".join(near_global))
     notes.append("局部系数的显著性来自局部 t 检验（自由度 n − tr(S)）；"
-                 "多重比较会放大假阳性，解释时建议看“显著比例”与空间格局，"
-                 "而不必纠结单个点位是否显著。")
+                 "报告的“系数统计”表同时给出原始 p<0.05 与 FDR 校正后 q<0.05 的显著比例，"
+                 "写论文时建议引用 FDR 校正后的结果，以免多重检验放大假阳性。")
 
     ls = {}
     if local_r2 is not None and np.isfinite(local_r2).any():
@@ -654,13 +752,15 @@ def _report_context(layer_name, n, skipped, y_name, x_names, model_idx,
         "fixed": fixed,
         "ols": ols, "gwr": gwr, "mgwr": mgwr,
         "diag": diag,
-        "coef_table": _coef_table(best, term_names, pvals),
+        "coef_table": _coef_table(best, term_names, pvals, qvals),
+        "use_fdr": qvals is not None,
         "local_stats": ls,
         "notes": notes,
     }
 
 
-def _summary(feedback, best, mgwr, gwr, ols, term_names, fixed):
+def _summary(feedback, best, mgwr, gwr, ols, term_names, fixed, pvals=None,
+             qvals=None):
     feedback.pushInfo("———— 结果摘要 ————")
     feedback.pushInfo("模型：%s" % ("MGWR（多带宽）" if mgwr is not None else "GWR（单带宽）"))
     feedback.pushInfo("R² = %.4f，校正 R² = %.4f，AICc = %.2f，有效参数 ENP = %.2f"
@@ -669,6 +769,10 @@ def _summary(feedback, best, mgwr, gwr, ols, term_names, fixed):
     feedback.pushInfo("对照：OLS AICc = %.2f ｜ GWR AICc = %.2f%s"
                       % (ols["aicc"], gwr["aicc"],
                          " ｜ MGWR AICc = %.2f" % mgwr["aicc"] if mgwr is not None else ""))
+    if pvals is not None and qvals is not None:
+        feedback.pushInfo(
+            "显著性：p<0.05 占 %.1f%% → FDR 校正后 q<0.05 占 %.1f%%"
+            % (np.mean(pvals < 0.05) * 100.0, np.mean(qvals < 0.05) * 100.0))
     if mgwr is not None:
         bw_txt = "，".join("%s=%s" % (nm, _bw_text(b, fixed))
                           for nm, b in zip(term_names, mgwr["bws"]))

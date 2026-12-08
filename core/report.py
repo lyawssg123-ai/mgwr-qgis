@@ -184,20 +184,35 @@ def build_html(ctx):
     # ---------- 系数 ----------
     ct = ctx.get("coef_table") or []
     if ct:
+        use_fdr = bool(ctx.get("use_fdr")) and any("sig_pos_q" in r for r in ct)
         add("<h2>三、局部系数统计</h2>")
-        add("<table><tr><th>变量</th><th>最小值</th><th>25%</th><th>中位数</th>"
-            "<th>均值</th><th>75%</th><th>最大值</th><th>显著正 (%)</th>"
-            "<th>显著负 (%)</th></tr>")
+        head = ("<tr><th>变量</th><th>最小值</th><th>25%</th><th>中位数</th>"
+                "<th>均值</th><th>75%</th><th>最大值</th><th>显著正 (%)</th>"
+                "<th>显著负 (%)</th>")
+        if use_fdr:
+            head += "<th>显著正<br>(FDR, %)</th><th>显著负<br>(FDR, %)</th>"
+        add(head + "</tr>")
         for r in ct:
-            add("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
-                "<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
-                % (html.escape(str(r["name"])), _f(r["min"]), _f(r["p25"]),
-                   _f(r["median"]), _f(r["mean"]), _f(r["p75"]), _f(r["max"]),
-                   _f(r.get("sig_pos"), 1), _f(r.get("sig_neg"), 1)))
+            row = ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+                   "<td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+                   % (html.escape(str(r["name"])), _f(r["min"]), _f(r["p25"]),
+                      _f(r["median"]), _f(r["mean"]), _f(r["p75"]), _f(r["max"]),
+                      _f(r.get("sig_pos"), 1), _f(r.get("sig_neg"), 1)))
+            if use_fdr:
+                row += "<td>%s</td><td>%s</td>" % (_f(r.get("sig_pos_q"), 1),
+                                                   _f(r.get("sig_neg_q"), 1))
+            add(row + "</tr>")
         add("</table>")
-        add("<div class='note'>“显著”指局部 t 检验 p&lt;0.05。若同一变量既有显著正、"
-            "又有显著负的局部估计，说明该变量的作用方向随位置改变，"
-            "这正是 GWR/MGWR 相对于全局回归的价值所在。</div>")
+        if use_fdr:
+            add("<div class='note'>左两列“显著”按原始局部 t 检验 p&lt;0.05 判定；"
+                "右侧两列按 <b>Benjamini-Hochberg FDR 校正</b>后的 q&lt;0.05 判定。"
+                "一次分析会产生 n×变量数 个局部检验，未校正时假阳性会明显偏多，"
+                "论文里建议引用 FDR 校正后的显著比例（图中三色分类图也按 q 值生成）。"
+                "</div>")
+        else:
+            add("<div class='note'>“显著”指局部 t 检验 p&lt;0.05。若同一变量既有显著正、"
+                "又有显著负的局部估计，说明该变量的作用方向随位置改变，"
+                "这正是 GWR/MGWR 相对于全局回归的价值所在。</div>")
 
     # ---------- 全局诊断 ----------
     d = ctx.get("diag") or {}

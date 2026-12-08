@@ -2,7 +2,7 @@
 name=MGWR (Multiscale GWR)
 qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
-description=Multiscale geographically weighted regression (MGWR) and GWR: per-variable bandwidths, local coefficients, t and p values, plus a self-contained HTML report. Pure Python, no extra dependencies.
+description=Multiscale geographically weighted regression (MGWR) and GWR: per-variable bandwidths, local coefficients, t and p values, FDR adjusted significance, automatic coefficient maps, plus a self-contained HTML report. Pure Python, no extra dependencies.
 about=MGWR and GWR for QGIS, matching the Multiscale Geographically Weighted Regression tool of ArcGIS Pro.
     Every feature gets its own regression coefficients, and each independent variable is allowed to have its own spatial bandwidth, so large-scale (global) and small-scale (local) processes can coexist in one model.
     Features:
@@ -10,13 +10,15 @@ about=MGWR and GWR for QGIS, matching the Multiscale Geographically Weighted Reg
     - Adaptive and fixed kernels, bisquare and gaussian
     - Bandwidth selection by AICc, AIC, BIC or CV, using golden section search
     - Outputs: local coefficients, standard errors, t values, p values, local R2, predicted values, residuals, local condition numbers
+    - Benjamini-Hochberg FDR adjusted significance for the n x p local t tests
+    - Automatic coefficient maps: one diverging (blue-white-red), quantile classified layer per variable, plus an optional three-class significance map (significant positive, significant negative, not significant), grouped in the layer tree
     - Diagnostics: OLS / GWR / MGWR model comparison, VIF, Jarque-Bera, Koenker-BP, residual Moran's I
     - One-click self-contained HTML report and coefficient CSV
-    The plugin is a Processing provider, so the algorithms also appear in the Processing Toolbox and can be used in batch runs or graphical models.
+    The plugin is a Processing provider, so the algorithms also appear in the Processing Toolbox and can be used in batch runs or graphical models. Long runs can be cancelled from the progress dialog, and the bandwidth search responds to cancellation immediately.
     The implementation is pure Python (numpy only, as shipped with QGIS). No network access, no bundled binaries, no external services.
     Numerically validated against the reference mgwr Python package on the Georgia sample data: selected bandwidths and local coefficients agree.
-    Sample data (400 points with known true coefficients) is included in the sample_data folder for a quick test run.
-version=1.0.2
+    Sample data (400 points with known true coefficients) is included and can be loaded from the plugin menu for a quick test run.
+version=1.0.3
 author=GIS Spatial Statistics Toolkit
 email=3563271561@qq.com
 category=Vector
@@ -29,7 +31,14 @@ experimental=False
 deprecated=False
 hasProcessingProvider=yes
 server=False
-changelog=1.0.2 - Fixed the Bandit B112 finding (try/except/continue in the source name helper) that blocked the previous upload.
+changelog=1.0.3 - New: automatic coefficient maps. Every variable gets a diverging (blue-white-red), quantile classified coefficient layer, plus an optional three-class significance map (significant positive, significant negative, not significant). They are created in a main-thread post-processor and grouped in a dedicated layer tree group, so the algorithm itself stays headless and batch runs are unaffected.
+    New: Benjamini-Hochberg FDR adjusted significance. Every local t test now also gets a q value (q_<var> layer field, CSV column and extra report table columns), which controls the false discovery rate across the n x p local tests.
+    New: a "Load demo data" toolbar button and menu entry that loads the bundled 400 point sample and opens the dialog.
+    New: a collinearity pre-check that warns about variables with VIF above 10 before the model is estimated.
+    Improved: cancellation is now honoured inside the bandwidth search, the back-fitting loop and the inference loop, not only between stages.
+    Improved: finer grained progress reporting during bandwidth search and MGWR back-fitting.
+    Fixed: fixed (distance based) kernels could not be used at all, because the upper bound of the automatically derived bandwidth search range became infinite.
+    1.0.2 - Fixed the Bandit B112 finding (try/except/continue in the source name helper) that blocked the previous upload.
     QAction is now resolved dynamically, so the plugin imports on both Qt5 (QGIS 3) and Qt6 (QGIS 4).
     Code style clean-up: unused import, trailing blank lines and continuation indentation reported by flake8.
     1.0.1 - Removed the deprecated supportsQt6 flag; qgisMaximumVersion raised to 4.99 so that QGIS 4 compatibility is detected from the metadata.

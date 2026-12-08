@@ -52,6 +52,16 @@ CRITERIA = ("AICc", "AIC", "BIC", "CV")
 KERNELS = ("bisquare", "gaussian")
 
 
+class CancelledByUser(Exception):
+    """计算被用户取消（由调用方传入的 cancel 回调触发），供上层转成取消信号。"""
+
+
+def _check_cancel(cancel):
+    """cancel 为返回 True 表示「已取消」的回调，None 表示不检查。"""
+    if cancel is not None and cancel():
+        raise CancelledByUser()
+
+
 # ==========================================================================
 # 1. 基础统计分布（避免依赖 scipy）
 # ==========================================================================
@@ -160,6 +170,49 @@ def t_sf(t, df):
     if not np.isfinite(t):
         return 0.0
     return 0.5 * _betai(df / 2.0, 0.5, df / (df + t * t))
+
+
+def pvalues_two_sided(tvalues, df):
+    """
+    逐元素算双侧 p 值：p = 2 · P(T > |t|)，形状与输入一致。
+
+    MGWR / GWR 每个要素每个变量都要做一次局部 t 检验，元素个数为 n×p，
+    因此这里单独抽出来，便于脱离 QGIS 测试与复用。
+    """
+    tv = np.asarray(tvalues, dtype=float)
+    out = np.empty(tv.shape)
+    flat_in = tv.ravel()
+    flat_out = out.ravel()
+    for i in range(flat_in.size):
+        flat_out[i] = 2.0 * t_sf(flat_in[i], df)
+    return np.clip(out, 0.0, 1.0)
+
+
+def fdr_bh(p):
+    """
+    Benjamini-Hochberg 假发现率（FDR）校正，返回与输入同形的 q 值。
+
+    局部 t 检验一次会产生 n×p 个 p 值，不做多重比较校正会大量假阳性；
+    报告与图层里的「显著性（FDR）」列即由本函数给出，判定阈值仍取 0.05。
+    非有限值（nan）原样保留。
+    """
+    arr = np.asarray(p, dtype=float)
+    shape = arr.shape
+    flat = arr.ravel()
+    ok = np.isfinite(flat)
+    q = np.full(flat.shape, np.nan)
+    m = int(ok.sum())
+    if m == 0:
+        return q.reshape(shape)
+    pv = flat[ok]
+    order = np.argsort(pv, kind="mergesort")
+    ranked = pv[order]
+    adj = ranked * float(m) / np.arange(1, m + 1)
+    adj = np.minimum.accumulate(adj[::-1])[::-1]      # 保证 q 单调不减
+    out = np.empty(m)
+    out[order] = np.clip(adj, 0.0, 1.0)
+    q[ok] = out
+    return q.reshape(shape)
 
 
 # ==========================================================================
@@ -282,9 +335,15 @@ def _dist_extremes(dist):
         idx = np.arange(len(rows))
         d[idx, rows] = np.inf          # 排除自身
         dmin = min(dmin, float(np.min(d)))
-        dmax = max(dmax, float(np.max(d)))
+        # 自身位置已被置为 inf，取最大值时必须先屏蔽掉这些 inf，
+        # 否则 dmax 会变成 inf，固定核的带宽搜索区间随之失效。
+        finite = d[np.isfinite(d)]
+        if finite.size:
+            dmax = max(dmax, float(finite.max()))
     if not np.isfinite(dmin):
         dmin = 1.0
+    if not np.isfinite(dmax) or dmax <= 0:
+        dmax = dmin * 2.0 if np.isfinite(dmin) and dmin > 0 else 1.0
     return dmin, dmax
 
 
@@ -292,7 +351,7 @@ def _dist_extremes(dist):
 # 3. GWR：给定带宽的估计
 # ==========================================================================
 def gwr_fit(coords, y, X, bw, kernel="bisquare", fixed=False, lite=False,
-            chunk=None, progress=None, dist=None):
+            chunk=None, progress=None, dist=None, cancel=None):
     """
     给定带宽的 GWR 估计。
 
@@ -327,6 +386,7 @@ def gwr_fit(coords, y, X, bw, kernel="bisquare", fixed=False, lite=False,
     cct = np.empty((n, p)) if not lite else None
 
     for s in range(0, n, chunk):
+        _check_cancel(cancel)
         rows = np.arange(s, min(s + chunk, n))
         m = len(rows)
         w = kernel_weights(dist.block(rows), bw, kernel, fixed,
@@ -382,18 +442,21 @@ def gwr_fit(coords, y, X, bw, kernel="bisquare", fixed=False, lite=False,
         out["cct"] = cct
         out["se"] = se
         out["tvalues"] = np.divide(betas, se, out=np.zeros_like(betas), where=se > 0)
-        out["local_r2"] = _local_r2(dist, y, resid, bw, kernel, fixed, chunk)
-        out["cond"] = _condition_numbers(dist, X, bw, kernel, fixed, chunk)
+        out["local_r2"] = _local_r2(
+            dist, y, resid, bw, kernel, fixed, chunk, cancel=cancel)
+        out["cond"] = _condition_numbers(
+            dist, X, bw, kernel, fixed, chunk, cancel=cancel)
     return out
 
 
-def _local_r2(dist, y, resid, bw, kernel, fixed, chunk):
+def _local_r2(dist, y, resid, bw, kernel, fixed, chunk, cancel=None):
     """逐点局部 R²（Fotheringham et al. 2002, p215 式 9.8/9.9）。"""
     n = y.shape[0]
     out = np.empty(n)
     r2 = resid ** 2
     hrow = None if fixed else dist.h(bw)
     for s in range(0, n, chunk):
+        _check_cancel(cancel)
         rows = np.arange(s, min(s + chunk, n))
         w = kernel_weights(dist.block(rows), bw, kernel, fixed,
                            None if hrow is None else hrow[rows])
@@ -405,7 +468,7 @@ def _local_r2(dist, y, resid, bw, kernel, fixed, chunk):
     return out
 
 
-def _condition_numbers(dist, X, bw, kernel, fixed, chunk):
+def _condition_numbers(dist, X, bw, kernel, fixed, chunk, cancel=None):
     """
     逐点局部条件数（多重共线性诊断）。
 
@@ -417,6 +480,7 @@ def _condition_numbers(dist, X, bw, kernel, fixed, chunk):
     out = np.empty(n)
     hrow = None if fixed else dist.h(bw)
     for s in range(0, n, chunk):
+        _check_cancel(cancel)
         rows = np.arange(s, min(s + chunk, n))
         w = kernel_weights(dist.block(rows), bw, kernel, fixed,
                            None if hrow is None else hrow[rows])
@@ -430,13 +494,14 @@ def _condition_numbers(dist, X, bw, kernel, fixed, chunk):
 # ==========================================================================
 # 4. 带宽选择
 # ==========================================================================
-def _score(dist, y, X, bw, kernel, fixed, criterion):
-    res = gwr_fit(dist, y, X, bw, kernel=kernel, fixed=fixed, lite=True)
+def _score(dist, y, X, bw, kernel, fixed, criterion, cancel=None):
+    res = gwr_fit(dist, y, X, bw, kernel=kernel, fixed=fixed, lite=True,
+                  cancel=cancel)
     return float(res[criterion.lower() if criterion != "AICc" else "aicc"])
 
 
 def golden_section(a, c, func, tol=1e-6, max_iter=200, int_score=False,
-                   delta=0.38197):
+                   delta=0.38197, cancel=None, on_eval=None):
     """
     黄金分割搜索（与 mgwr / GWR4 相同：以目标函数两侧取值之差作为收敛判据）。
     返回 (最优带宽, 目标函数值, 搜索历史)
@@ -456,9 +521,12 @@ def golden_section(a, c, func, tol=1e-6, max_iter=200, int_score=False,
         if key not in cache:
             cache[key] = func(key)
             history.append((key, cache[key]))
+            if on_eval is not None:
+                on_eval()
         return cache[key]
 
     while abs(diff) > tol and iters < max_iter:
+        _check_cancel(cancel)
         iters += 1
         if int_score:
             b, d = float(round(b)), float(round(d))
@@ -479,12 +547,16 @@ def golden_section(a, c, func, tol=1e-6, max_iter=200, int_score=False,
 
 def select_bw(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
               search="golden_section", bw_min=None, bw_max=None, interval=None,
-              tol=1e-6, max_iter=200, progress=None, dist=None):
+              tol=1e-6, max_iter=200, progress=None, dist=None,
+              cancel=None, on_eval=None):
     """
     单带宽选择。
 
     返回 (最优带宽, 最优目标函数值, 搜索历史)
     自适应带宽返回整数（邻居数，含自身）；固定带宽返回距离。
+
+    on_eval 会在每次真正计算目标函数后调用一次（用于细化进度与响应取消），
+    cancel 返回 True 时抛出 CancelledByUser。
     """
     dist = _as_dist(coords, dist)
     y = np.asarray(y, dtype=float).ravel()
@@ -497,7 +569,7 @@ def select_bw(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
         b = float(bw)
         if not fixed:
             b = float(min(max(int(round(b)), p + 1), n))
-        return _score(dist, y, X, b, kernel, fixed, criterion)
+        return _score(dist, y, X, b, kernel, fixed, criterion, cancel=cancel)
 
     int_score = not fixed
     if search == "interval":
@@ -515,8 +587,11 @@ def select_bw(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
         best_bw, best = lo, np.inf
         hist = []
         while x <= hi + 1e-9:
+            _check_cancel(cancel)
             v = func(x)
             hist.append((x, v))
+            if on_eval is not None:
+                on_eval()
             if v < best:
                 best_bw, best = float(round(x)) if int_score else float(x), v
             x += step
@@ -537,7 +612,7 @@ def select_bw(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
         if c <= a:
             return float(min(n, max(p + 2, n // 2))), func(c), []
     return golden_section(a, c, func, tol=tol, max_iter=max_iter,
-                          int_score=int_score)
+                          int_score=int_score, cancel=cancel, on_eval=on_eval)
 
 
 # ==========================================================================
@@ -547,7 +622,7 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
              search="golden_section", bw_min=None, bw_max=None,
              init_bw=None, max_iter=200, tol=1e-5, bw_refit_iters=10,
              bws_same_times=5, inference="auto", exact_max_n=1200,
-             progress=None, log=None):
+             progress=None, log=None, cancel=None):
     """
     多尺度 GWR（MGWR）估计：迭代 GAM 反拟合算法。
 
@@ -579,7 +654,7 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
     if init_bw is None:
         init_bw, init_score, _ = select_bw(
             dist, y, X, kernel=kernel, fixed=fixed, criterion=criterion,
-            search=search, bw_min=bw_min, bw_max=bw_max)
+            search=search, bw_min=bw_min, bw_max=bw_max, cancel=cancel)
         say("初始（单）带宽：%s，%s=%.4f" % (init_bw, criterion, init_score))
     else:
         init_bw = float(init_bw)
@@ -593,9 +668,11 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
     params = g0["betas"].copy()
 
     for it in range(1, max_iter + 1):
+        _check_cancel(cancel)
         new_xb = np.empty_like(X)
         params = np.empty_like(X)
         for j in range(k):
+            _check_cancel(cancel)
             tmp_y = xb[:, j] + err
             xj = X[:, j:j + 1]
             if stable_counter >= bws_same_times or it > bw_refit_iters:
@@ -604,13 +681,17 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
                 bw, _, _ = select_bw(
                     dist, tmp_y, xj, kernel=kernel, fixed=fixed,
                     criterion=criterion, search=search,
-                    bw_min=bw_min, bw_max=bw_max)
+                    bw_min=bw_min, bw_max=bw_max, cancel=cancel)
             r = gwr_fit(dist, tmp_y, xj, bw, kernel=kernel, fixed=fixed,
-                        lite=True)
+                        lite=True, cancel=cancel)
             err = tmp_y - r["predy"]
             params[:, j] = r["betas"][:, 0]
             new_xb[:, j] = r["predy"]
             bws[j] = bw
+            if progress is not None:
+                # 反拟合步数未知，用渐近式把进度推到 0.84，避免卡在 0
+                done = (it - 1) * k + (j + 1)
+                progress(min(0.84, 0.84 * (1.0 - 1.0 / (1.0 + 0.45 * done))))
         if it > 1 and np.all(bws_history[-1] == bws):
             stable_counter += 1
         else:
@@ -622,8 +703,6 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
         xb = new_xb
         scores.append(soc)
         bws_history.append(bws.copy())
-        if progress is not None:
-            progress(min(1.0, it / float(max_iter)) * 0.85)
         say("反拟合第 %d 轮：SOC=%.3e，带宽=%s" % (
             it, soc, ", ".join(_fmt_bw(b, fixed) for b in bws)))
         if soc < tol:
@@ -637,11 +716,12 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
     # ---- 推断：ENP_j 与系数标准误 ----
     if inference == "exact" or (inference == "auto" and n <= exact_max_n):
         enp_j, cct = _mgwr_inference(dist, X, betas, bws, kernel, fixed,
-                                     n, progress=progress)
+                                     n, progress=progress, cancel=cancel)
     else:
         if inference == "exact":
             say("提示：样本量较大，已自动改用近似推断以保证速度")
-        enp_j, cct = _mgwr_inference_approx(dist, X, bws, kernel, fixed)
+        enp_j, cct = _mgwr_inference_approx(dist, X, bws, kernel, fixed,
+                                            cancel=cancel)
 
     tr_s = float(np.sum(enp_j))
     sigma2 = rss / max(n - tr_s, _TINY)
@@ -678,10 +758,11 @@ def mgwr_fit(coords, y, X, kernel="bisquare", fixed=False, criterion="AICc",
         "adj_rsquared": (1.0 - (1.0 - rsq) * (n - 1) / max(n - tr_s - 1.0, _TINY)
                          if tss > 0 else np.nan),
         "enp": tr_s,
-        "local_r2": _local_r2_multi(dist, y, resid, bws, kernel, fixed),
+        "local_r2": _local_r2_multi(dist, y, resid, bws, kernel, fixed,
+                                    cancel=cancel),
         # 局部条件数用各变量带宽的均值作为窗口（MGWR 没有单一窗口）
         "cond": _condition_numbers(dist, X, float(np.mean(bws)), kernel, fixed,
-                                   _auto_chunk(n)),
+                                   _auto_chunk(n), cancel=cancel),
     }
 
 
@@ -692,7 +773,7 @@ def _fmt_bw(bw, fixed):
 
 
 def _mgwr_inference(dist, X, betas, bws, kernel, fixed, n, block=None,
-                    max_iter=200, tol=1e-8, progress=None):
+                    max_iter=200, tol=1e-8, progress=None, cancel=None):
     """
     精确推断（Li & Fotheringham 2020）：逐列分块求解各变量系数反馈矩阵 G_j，
     其中 G_j 满足 beta_j = G_j y，并由反拟合迭代
@@ -709,10 +790,12 @@ def _mgwr_inference(dist, X, betas, bws, kernel, fixed, n, block=None,
     # 预计算 A_j 的分块信息：A_j[i, :] = w_i * x_j' / sum_m(w_im * x_mj^2)
     smoothers = []
     for j in range(k):
+        _check_cancel(cancel)
         parts = []
         step = max(block * 4, 256)
         hrow = None if fixed else dist.h(bws[j])
         for s in range(0, n, step):
+            _check_cancel(cancel)
             rows = np.arange(s, min(s + step, n))
             w = kernel_weights(dist.block(rows), bws[j], kernel, fixed,
                                None if hrow is None else hrow[rows])
@@ -731,6 +814,7 @@ def _mgwr_inference(dist, X, betas, bws, kernel, fixed, n, block=None,
     enp_j = np.zeros(k)
     cct = np.zeros((n, k))
     for s in range(0, n, block):
+        _check_cancel(cancel)
         cols = np.arange(s, min(s + block, n))
         m = len(cols)
         init = np.zeros((n, m))
@@ -758,16 +842,18 @@ def _mgwr_inference(dist, X, betas, bws, kernel, fixed, n, block=None,
     return enp_j, cct
 
 
-def _mgwr_inference_approx(dist, X, bws, kernel, fixed):
+def _mgwr_inference_approx(dist, X, bws, kernel, fixed, cancel=None):
     """近似推断：各分量视作独立单变量 GWR。"""
     n, k = X.shape
     enp_j = np.zeros(k)
     cct = np.zeros((n, k))
     chunk = _auto_chunk(n)
     for j in range(k):
+        _check_cancel(cancel)
         xj = X[:, j]
         hrow = None if fixed else dist.h(bws[j])
         for s in range(0, n, chunk):
+            _check_cancel(cancel)
             rows = np.arange(s, min(s + chunk, n))
             w = kernel_weights(dist.block(rows), bws[j], kernel, fixed,
                                None if hrow is None else hrow[rows])
@@ -779,7 +865,7 @@ def _mgwr_inference_approx(dist, X, bws, kernel, fixed):
     return enp_j, cct
 
 
-def _local_r2_multi(dist, y, resid, bws, kernel, fixed):
+def _local_r2_multi(dist, y, resid, bws, kernel, fixed, cancel=None):
     """
     MGWR 的局部 R²：以各变量带宽的均值作为局部窗口，
     用加权局部均值与全局拟合残差计算（与 ArcGIS 报告口径接近）。
@@ -795,6 +881,7 @@ def _local_r2_multi(dist, y, resid, bws, kernel, fixed):
         bw = int(max(X_MIN_NEIGH, min(n - 1, round(float(np.mean(bws))))))
         hrow = dist.h(bw)
     for s in range(0, n, chunk):
+        _check_cancel(cancel)
         rows = np.arange(s, min(s + chunk, n))
         w = kernel_weights(dist.block(rows), bw, kernel, fixed,
                            None if hrow is None else hrow[rows])
